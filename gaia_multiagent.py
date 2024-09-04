@@ -1,14 +1,14 @@
+# THIS IS EXPERIMENTAL! IT RELIES ON A NON-YET-MERGED BRANCH OF TRANFORMERS? IT WONT WORK OUT OF THE BOX.
+
+
 import asyncio
 import os
 from typing import Optional
-import json
 import pandas as pd
 from dotenv import load_dotenv
 import datasets
 from huggingface_hub import login
-
-from transformers.agents import ReactCodeAgent, ReactJsonAgent, HfEngine
-from transformers.agents.llm_engine import DEFAULT_CODEAGENT_REGEX_GRAMMAR, DEFAULT_JSONAGENT_REGEX_GRAMMAR
+from transformers.agents import ReactCodeAgent, ReactJsonAgent, HfApiEngine
 from transformers.agents.agents import DEFAULT_REACT_JSON_SYSTEM_PROMPT
 from transformers.agents.default_tools import Tool, PythonInterpreterTool
 from transformers.agents.llm_engine import MessageRole
@@ -26,7 +26,7 @@ from scripts.tools.mdconvert import MarkdownConverter
 from scripts.reformulator import prepare_response
 from scripts.run_agents import answer_questions
 from scripts.tools.visual_qa import VisualQATool, VisualQAGPT4Tool
-from scripts.llm_engines import OpenAIEngine, AnthropicEngine
+from scripts.llm_engines import OpenAIEngine, AnthropicEngine, NIMEngine
 load_dotenv(override=True)
 login(os.getenv("HUGGINGFACEHUB_API_TOKEN"))
 
@@ -43,14 +43,12 @@ SET = "validation"
 # proprietary_llm_engine = AnthropicEngine(use_bedrock=True)
 proprietary_llm_engine = OpenAIEngine()
 
-url_llama3 = "meta-llama/Meta-Llama-3-70B-Instruct"
-url_qwen2 = "https://azbwihkodyacoe54.us-east-1.aws.endpoints.huggingface.cloud"
-url_command_r = "CohereForAI/c4ai-command-r-plus"
-url_gemma2 = "google/gemma-2-27b-it"
-url_custom_llama = "https://lki4zbjpelxely5v.us-east-1.aws.endpoints.huggingface.cloud/"
-url_custom_llama = "meta-llama/Meta-Llama-3.1-70B-Instruct"
+repo_id_llama3 = "meta-llama/Meta-Llama-3-70B-Instruct"
+repo_id_command_r = "CohereForAI/c4ai-command-r-plus"
+repo_id_gemma2 = "google/gemma-2-27b-it"
+repo_id_llama = "meta-llama/Meta-Llama-3.1-70B-Instruct"
 
-URL_OS_MODEL = url_custom_llama
+REPO_ID_OS_MODEL = repo_id_llama
 ### LOAD EVALUATION DATASET
 
 eval_ds = datasets.load_dataset("gaia-benchmark/GAIA", "2023_all")[SET]
@@ -72,8 +70,8 @@ print("Loaded evaluation dataset:")
 print(pd.Series(eval_ds["task"]).value_counts())
 
 
-websurfer_llm_engine = HfEngine(
-    model=url_custom_llama,
+websurfer_llm_engine = NIMEngine(
+    model=REPO_ID_OS_MODEL,
 )  # chosen for its high context length
 
 # Replace with OAI if needed
@@ -169,37 +167,25 @@ surfer_agent = ReactJsonAgent(
     max_iterations=10,
     verbose=2,
     # grammar = DEFAULT_JSONAGENT_REGEX_GRAMMAR,
-    system_prompt=DEFAULT_REACT_JSON_SYSTEM_PROMPT + "\nAdditionally, if after some searching you find out that you need more information to answer the question, you can use `final_answer` with your request for clarification as argument to request for more information.",
-    # planning_interval=4,
-    # plan_type="structured",
+    system_prompt=DEFAULT_REACT_JSON_SYSTEM_PROMPT,
+    planning_interval=4,
+    plan_type="default",
 )
-from transformers.agents.agents import ManagedAgent
-search_agent = ManagedAgent(
-    surfer_agent,
-    "search_agent",
-    """A team member that will browse the internet to answer your question.
-Ask him for all your web-search related questions, but he's unable to do problem-solving.
-Provide him as much context as possible, in particular if you need to search on a specific timeframe!
-And don't hesitate to provide them with a complex search task, like finding a difference between two webpages.
-""",
-    additional_prompting="""You can navigate to .txt or .pdf online files using your 'visit_page' tool.
-If it's another format, you can return the url of the file, and your manager will handle the download and inspection from there."""
-)
-
 
 from transformers.agents.agents import ManagedAgent
 
 search_agent = ManagedAgent(
     surfer_agent,
-    "search",
+    "web_search",
     description="""A team member that will browse the internet to answer your question.
 Ask him for all your web-search related questions, but he's unable to do problem-solving.
 Provide him as much context as possible, in particular if you need to search on a specific timeframe!
-And don't hesitate to provide them with a complex search task, like finding a difference between two webpages.
-""",
+And don't hesitate to provide him with a complex search task, like finding a difference between two webpages.""",
     additional_prompting="""You can navigate to .txt or .pdf online files using your 'visit_page' tool.
 If it's another format, you can return the url of the file, and your manager will handle the download and inspection from there.
-""")
+Additionally, if after some searching you find out that you need more information to answer the question, you can use `final_answer` with your request for clarification as argument to request for more information.""",
+    provide_run_summary=True
+)
 
 ti_tool = TextInspectorTool()
 
@@ -211,7 +197,7 @@ TASK_SOLVING_TOOLBOX = [
 if USE_JSON:
     TASK_SOLVING_TOOLBOX.append(PythonInterpreterTool())
 
-hf_llm_engine = HfEngine(model=URL_OS_MODEL)
+hf_llm_engine = NIMEngine(model=REPO_ID_OS_MODEL)
 
 llm_engine = hf_llm_engine if USE_OS_MODELS else proprietary_llm_engine
 
@@ -220,7 +206,6 @@ react_agent = ReactCodeAgent(
     tools=TASK_SOLVING_TOOLBOX,
     max_iterations=12,
     verbose=0,
-    memory_verbose=True,
     # grammar=DEFAULT_CODEAGENT_REGEX_GRAMMAR,
     additional_authorized_imports=[
         "requests",
@@ -248,12 +233,9 @@ react_agent = ReactCodeAgent(
         "csv",
         "fractions",
     ],
-    # planning_interval=2,
-    # plan_type="structured",
+    planning_interval=4,
     managed_agents=[search_agent]
 )
-print("PROMPTTT:")
-print(react_agent.system_prompt)
 
 if USE_JSON:
     react_agent = ReactJsonAgent(
@@ -261,7 +243,6 @@ if USE_JSON:
         tools=TASK_SOLVING_TOOLBOX,
         max_iterations=12,
         verbose=0,
-        memory_verbose=True,
     )
 
 ### EVALUATE
@@ -282,12 +263,11 @@ async def call_transformers(agent, question: str, **kwargs) -> str:
         ],
     }
 
-react_agent.run("Could you find me a cheap house currently for sale in Miami?")
 
 results = asyncio.run(answer_questions(
     eval_ds,
     react_agent,
-    "react_code_gpt4o_13_aug_managedagent_noplanning_nogrammar",
+    "react_code_gpt-4o_03_sept_managedagent-summary_planning",
     output_folder=f"{OUTPUT_DIR}/{SET}",
     agent_call_function=call_transformers,
     visual_inspection_tool = VisualQAGPT4Tool(),
